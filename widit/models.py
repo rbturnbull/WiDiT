@@ -1,3 +1,4 @@
+import itertools
 from typing import Sequence
 from abc import ABC
 from pathlib import Path
@@ -210,6 +211,7 @@ class WiDiT(ModelBase):
         timestep: torch.Tensor | None = None,
         *,
         conditioned: torch.Tensor | None = None,
+        flip_average: bool | str = False,
         **_: dict,
     ) -> torch.Tensor:
         """
@@ -218,6 +220,17 @@ class WiDiT(ModelBase):
           timestep:     (N,) or None — optional diffusion timestep (or other scalar schedule)
           conditioned:  optional (N, C, *spatial) — REQUIRED if `use_conditioning=True`,
                         must be omitted if `use_conditioning=False`.
+          flip_average: inference option against the period-2 checkerboard that the
+                        per-position output of the patch head can produce.
+                        ``False`` (default): a single forward pass, as before.
+                        ``True`` or ``"all"``: run on every combination of flips of the
+                        spatial axes (2**spatial_dim passes), flip each output back and
+                        average. Fixed per-position offsets cancel exactly.
+                        ``"random"``: one random combination of flips per call (one pass).
+                        Called once per diffusion step, offsets change sign at random
+                        between steps and mostly cancel. Uses torch's random generator.
+                        Not meant for training. The flips act on `input_tensor` and
+                        `conditioned`; the timestep is unchanged.
 
         Returns:
           (N, out_channels, *spatial)
@@ -234,6 +247,39 @@ class WiDiT(ModelBase):
             assert conditioned is None, \
                 "This model was constructed with use_conditioning=False; do not pass `conditioned`."
 
+        if flip_average is False:
+            return self._forward(input_tensor, timestep, conditioned)
+
+        spatial_axes = tuple(range(2, 2 + self.spatial_dim))
+        if flip_average is True or flip_average == "all":
+            flip_sets = [
+                tuple(axis for axis, use in zip(spatial_axes, mask) if use)
+                for mask in itertools.product((False, True), repeat=self.spatial_dim)
+            ]
+        elif flip_average == "random":
+            mask = torch.randint(0, 2, (self.spatial_dim,)).tolist()
+            flip_sets = [tuple(axis for axis, use in zip(spatial_axes, mask) if use)]
+        else:
+            raise ValueError(f"flip_average must be False, True, 'all' or 'random', got {flip_average!r}")
+
+        def flip(tensor: torch.Tensor | None, axes: tuple[int, ...]) -> torch.Tensor | None:
+            if tensor is None or not axes:
+                return tensor
+            return tensor.flip(axes)
+
+        output = None
+        for axes in flip_sets:
+            result = flip(self._forward(flip(input_tensor, axes), timestep, flip(conditioned, axes)), axes)
+            output = result if output is None else output + result
+        return output / len(flip_sets)
+
+    def _forward(
+        self,
+        input_tensor: torch.Tensor,
+        timestep: torch.Tensor | None,
+        conditioned: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """A single forward pass, after the inputs have been checked."""
         batch_size = input_tensor.shape[0]
         spatial_sizes = tuple(input_tensor.shape[2 + i] for i in range(self.spatial_dim))
 

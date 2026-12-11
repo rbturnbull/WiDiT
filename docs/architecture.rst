@@ -93,6 +93,35 @@ Each preset exists for both dimensions, for example ``WiDiT2D_B`` and
 ``WiDiT3D_B``. The 2D and 3D versions have almost the same number of
 parameters.
 
+Flip averaging
+--------------
+
+The output layer predicts each patch of ``p^k`` pixels with separate weights
+for each position in the patch. A trained model can therefore add a small
+fixed offset to each position, which shows up as a period-``p`` checkerboard,
+most visibly in diffusion sampling, where the offset is added at every step.
+
+At inference, ``flip_average`` cancels it without retraining or changing the
+checkpoint:
+
+.. code-block:: python
+
+    # Exact: average over every combination of flips (2**spatial_dim passes).
+    out = model(x_t, t, conditioned=y, flip_average=True)
+
+    # Cheap: one random combination of flips per call (one pass).
+    out = model(x_t, t, conditioned=y, flip_average="random")
+
+The input and the conditioning image are flipped, the output is flipped back,
+and the results are averaged. A flip maps the patch grid onto itself, so a
+fixed per-position offset moves to the mirrored position and the average
+cancels it, while structure that flips with the input is kept. For
+diffusion, pass it at every sampling step (for example through the sampler's
+``model_kwargs``) rather than averaging finished samples. ``"random"``
+then flips differently at each step, so offsets mostly cancel instead of
+accumulating. The default, ``False``, is a single pass as before. The option
+is meant for inference, not training.
+
 U-Net
 =====
 

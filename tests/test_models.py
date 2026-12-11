@@ -461,3 +461,121 @@ def test_widit_conditioned_requires_conditioned_arg():
                   num_heads=2, patch_size=2, window_size=4, use_conditioning=True)
     with pytest.raises(AssertionError):
         _ = model(x, timestep=None)  # no conditioned passed
+
+
+# -------------------- WiDiT flip_average --------------------
+
+def _small_widit(spatial_dim, use_conditioning=True, out_channels=2):
+    return WiDiT(
+        spatial_dim=spatial_dim,
+        patch_size=2,
+        in_channels=1,
+        hidden_size=32,
+        depth=2,
+        num_heads=2,
+        window_size=4,
+        mlp_ratio=2.0,
+        out_channels=out_channels,
+        use_conditioning=use_conditioning,
+    )
+
+
+def _set_per_position_bias(model):
+    """Make the head output only a fixed offset for each position in a patch."""
+    final = model.final.linear
+    with torch.no_grad():
+        final.weight.zero_()
+        final.bias.copy_(torch.arange(final.bias.numel(), dtype=final.bias.dtype))
+    return final.bias.view(-1, model.out_channels)  # (p^k, out_channels)
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+@pytest.mark.parametrize("mode", [True, "all"])
+def test_widit_flip_average_cancels_per_position_offsets(spatial_dim, mode):
+    torch.manual_seed(0)
+    model = _small_widit(spatial_dim).eval()
+    offsets = _set_per_position_bias(model)
+    x, t, cond = _rand_2d(h=8, w=8) if spatial_dim == 2 else _rand_3d(d=8, h=8, w=8)
+
+    with torch.no_grad():
+        plain = model(x, t, conditioned=cond)
+        averaged = model(x, t, conditioned=cond, flip_average=mode)
+
+    # Without averaging, the output varies with the position inside each patch.
+    assert plain.flatten(2).std(dim=-1).min() > 0
+    # With averaging over every flip, each channel is the mean of its offsets everywhere.
+    expected = offsets.mean(dim=0).view(1, -1, *([1] * spatial_dim)).expand_as(averaged)
+    assert torch.allclose(averaged, expected, atol=1e-5)
+
+
+def test_widit_flip_average_false_is_unchanged():
+    torch.manual_seed(0)
+    model = _small_widit(2).eval()
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        assert torch.equal(model(x, t, conditioned=cond), model(x, t, conditioned=cond, flip_average=False))
+        assert torch.equal(model(x, t, conditioned=cond), model._forward(x, t, cond))
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_flip_average_keeps_flip_equivariant_output(spatial_dim, monkeypatch):
+    """An output that already flips with its inputs is unchanged by the averaging,
+    and the conditioning image is flipped together with the input."""
+    model = _small_widit(spatial_dim)
+    monkeypatch.setattr(model, "_forward", lambda x, t, cond: 2 * x + cond)
+    x, t, cond = _rand_2d(h=8, w=6) if spatial_dim == 2 else _rand_3d(d=4, h=6, w=8)
+    for mode in (True, "all", "random"):
+        assert torch.allclose(model(x, t, conditioned=cond, flip_average=mode), 2 * x + cond)
+
+
+def test_widit_flip_average_unconditioned():
+    torch.manual_seed(0)
+    model = _small_widit(2, use_conditioning=False).eval()
+    offsets = _set_per_position_bias(model)
+    x, t, _ = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        averaged = model(x, t, flip_average=True)
+    assert torch.allclose(averaged, offsets.mean(dim=0).view(1, -1, 1, 1).expand_as(averaged), atol=1e-5)
+
+
+def test_widit_flip_average_random_uses_one_flip_per_call(monkeypatch):
+    torch.manual_seed(0)
+    model = _small_widit(2).eval()
+    _set_per_position_bias(model)
+    x, t, cond = _rand_2d(h=8, w=8)
+
+    calls = []
+    original = model._forward
+    monkeypatch.setattr(model, "_forward", lambda *args: calls.append(1) or original(*args))
+
+    with torch.no_grad():
+        candidates = [
+            model._forward(x.flip(axes), t, cond.flip(axes)).flip(axes) if axes else model._forward(x, t, cond)
+            for axes in [(), (2,), (3,), (2, 3)]
+        ]
+        calls.clear()
+        seen = set()
+        for seed in range(20):
+            torch.manual_seed(seed)
+            out = model(x, t, conditioned=cond, flip_average="random")
+            matches = [i for i, c in enumerate(candidates) if torch.allclose(out, c, atol=1e-6)]
+            assert len(matches) >= 1
+            seen.add(matches[0])
+    assert len(calls) == 20  # one forward pass per call
+    assert seen == {0, 1, 2, 3}  # every flip combination occurs, including no flip
+
+    # Reproducible under a fixed seed.
+    with torch.no_grad():
+        torch.manual_seed(123)
+        a = model(x, t, conditioned=cond, flip_average="random")
+        torch.manual_seed(123)
+        b = model(x, t, conditioned=cond, flip_average="random")
+    assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("bad", ["none", "ALL", 1, 2.0, None])
+def test_widit_flip_average_rejects_unknown_values(bad):
+    model = _small_widit(2)
+    x, t, cond = _rand_2d(h=8, w=8)
+    with pytest.raises(ValueError, match="flip_average"):
+        model(x, t, conditioned=cond, flip_average=bad)
