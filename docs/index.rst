@@ -18,6 +18,7 @@ WiDiT: Windowed Diffusion Transformer (2D/3D)
    :caption: Contents:
 
    quickstart
+   architecture
    training
    api
    credits
