@@ -1,6 +1,7 @@
 # tests/test_models.py
 import pytest
 import torch
+import torch.nn as nn
 
 from widit import WiDiT, Unet, PRESETS, load_model
 
@@ -465,7 +466,7 @@ def test_widit_conditioned_requires_conditioned_arg():
 
 # -------------------- WiDiT flip_average --------------------
 
-def _small_widit(spatial_dim, use_conditioning=True, out_channels=2):
+def _small_widit(spatial_dim, use_conditioning=True, out_channels=2, output_head="conv"):
     return WiDiT(
         spatial_dim=spatial_dim,
         patch_size=2,
@@ -477,11 +478,12 @@ def _small_widit(spatial_dim, use_conditioning=True, out_channels=2):
         mlp_ratio=2.0,
         out_channels=out_channels,
         use_conditioning=use_conditioning,
+        output_head=output_head,
     )
 
 
 def _set_per_position_bias(model):
-    """Make the head output only a fixed offset for each position in a patch."""
+    """Make the (linear) head output only a fixed offset for each position in a patch."""
     final = model.final.linear
     with torch.no_grad():
         final.weight.zero_()
@@ -493,7 +495,7 @@ def _set_per_position_bias(model):
 @pytest.mark.parametrize("mode", [True, "all"])
 def test_widit_flip_average_cancels_per_position_offsets(spatial_dim, mode):
     torch.manual_seed(0)
-    model = _small_widit(spatial_dim).eval()
+    model = _small_widit(spatial_dim, output_head="linear").eval()
     offsets = _set_per_position_bias(model)
     x, t, cond = _rand_2d(h=8, w=8) if spatial_dim == 2 else _rand_3d(d=8, h=8, w=8)
 
@@ -530,7 +532,7 @@ def test_widit_flip_average_keeps_flip_equivariant_output(spatial_dim, monkeypat
 
 def test_widit_flip_average_unconditioned():
     torch.manual_seed(0)
-    model = _small_widit(2, use_conditioning=False).eval()
+    model = _small_widit(2, use_conditioning=False, output_head="linear").eval()
     offsets = _set_per_position_bias(model)
     x, t, _ = _rand_2d(h=8, w=8)
     with torch.no_grad():
@@ -540,7 +542,7 @@ def test_widit_flip_average_unconditioned():
 
 def test_widit_flip_average_random_uses_one_flip_per_call(monkeypatch):
     torch.manual_seed(0)
-    model = _small_widit(2).eval()
+    model = _small_widit(2, output_head="linear").eval()
     _set_per_position_bias(model)
     x, t, cond = _rand_2d(h=8, w=8)
 
@@ -579,3 +581,176 @@ def test_widit_flip_average_rejects_unknown_values(bad):
     x, t, cond = _rand_2d(h=8, w=8)
     with pytest.raises(ValueError, match="flip_average"):
         model(x, t, conditioned=cond, flip_average=bad)
+
+
+# ---- Output head: convolutional (default) and linear (legacy) ----
+
+def _legacy_state_and_config(spatial_dim=2):
+    """A checkpoint as saved before the output_head option existed (linear head, no key in config)."""
+    torch.manual_seed(0)
+    legacy = _small_widit(spatial_dim, output_head="linear")
+    with torch.no_grad():
+        for parameter in legacy.parameters():
+            parameter.normal_(0, 0.05)
+    config = dict(legacy.config)
+    config.pop("output_head")
+    config.pop("head_channels")
+    return legacy, config
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_conv_head_is_default_and_shapes(spatial_dim):
+    model = WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=2, num_heads=2, window_size=4, out_channels=2)
+    assert model.output_head == "conv"
+    assert model.config["output_head"] == "conv"
+    assert model.config["head_channels"] == 32
+    patch_volume = 2 ** spatial_dim
+    assert model.final.linear.out_features == patch_volume * 32
+    convs = [m for m in model.output_conv if isinstance(m, (nn.Conv2d, nn.Conv3d))]
+    assert len(convs) == 2
+    assert convs[-1].out_channels == 2
+    x, t, cond = _rand_2d(h=8, w=12) if spatial_dim == 2 else _rand_3d(d=4, h=8, w=8)
+    out = model(x, t, conditioned=cond)
+    assert out.shape == (x.shape[0], 2, *x.shape[2:])
+
+
+def test_widit_linear_head_has_no_convolutions():
+    model = _small_widit(2, output_head="linear")
+    assert model.output_conv is None
+    assert model.final.linear.out_features == 4 * 2
+    assert not any(key.startswith("output_conv.") for key in model.state_dict())
+
+
+def test_widit_rejects_unknown_output_head():
+    with pytest.raises(ValueError, match="output_head"):
+        _small_widit(2, output_head="deconv")
+
+
+def test_widit_conv_head_starts_at_zero_and_trains():
+    """adaLN-Zero: the output starts at zero, but gradients still reach the final layer."""
+    torch.manual_seed(0)
+    model = _small_widit(2)
+    x, t, cond = _rand_2d(h=8, w=8)
+    out = model(x, t, conditioned=cond)
+    assert torch.allclose(out, torch.zeros_like(out))
+    (out - 1).pow(2).mean().backward()
+    assert model.final.linear.weight.grad.abs().sum() > 0
+    assert all(conv.bias.abs().sum() == 0 for conv in model.output_conv if isinstance(conv, nn.Conv2d))
+
+
+def test_widit_conv_head_has_no_checkerboard_from_per_position_offsets():
+    """Offsets that differ between positions within a patch are mixed across patch boundaries
+    by the convolutions, unlike the linear head where they repeat as a checkerboard."""
+    torch.manual_seed(0)
+    model = _small_widit(2).eval()
+    with torch.no_grad():
+        # Same features at every position of every patch -> spatially uniform output in the interior.
+        model.final.linear.weight.zero_()
+        model.final.linear.bias.copy_(torch.randn(model.head_channels).repeat(4))
+        x, t, cond = _rand_2d(h=16, w=16)
+        out = model(x, t, conditioned=cond)
+    interior = out[..., 2:-2, 2:-2]  # two 3x3 convolutions: the zero padding reaches 2 pixels in
+    assert torch.allclose(interior, interior[..., :1, :1].expand_as(interior), atol=1e-5)
+
+
+def test_widit_custom_head_channels():
+    model = WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, head_channels=8)
+    assert model.final.linear.out_features == 4 * 8
+    assert model.output_conv[0].in_channels == 8
+    with pytest.raises(AssertionError):
+        WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, head_channels=0)
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_legacy_checkpoint_loads_with_load(tmp_path, spatial_dim):
+    """A checkpoint saved before output_head existed loads into the linear head and gives the
+    same outputs as the model that saved it."""
+    legacy, config = _legacy_state_and_config(spatial_dim)
+    path = tmp_path / "legacy.pt"
+    torch.save({"model_state": legacy.state_dict(), "config": config}, path)
+
+    for loaded in (WiDiT.load(path), load_model(path)):
+        assert isinstance(loaded, WiDiT)
+        assert loaded.output_head == "linear"
+        assert loaded.output_conv is None
+        x, t, cond = _rand_2d(h=8, w=8) if spatial_dim == 2 else _rand_3d(d=4, h=8, w=8)
+        with torch.no_grad():
+            torch.testing.assert_close(loaded(x, t, conditioned=cond), legacy(x, t, conditioned=cond))
+
+
+def test_widit_legacy_state_dict_loads_into_default_model():
+    """Loading an old state dict into a model built with the new default (e.g. by an app that
+    constructs the model and then loads weights) switches the head back to linear."""
+    legacy, _ = _legacy_state_and_config(2)
+    model = _small_widit(2)
+    assert model.output_head == "conv"
+    model.load_state_dict(legacy.state_dict())
+    assert model.output_head == "linear"
+    assert model.config["output_head"] == "linear"
+    assert model.output_conv is None
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(model(x, t, conditioned=cond), legacy(x, t, conditioned=cond))
+
+
+def test_widit_state_dict_load_inside_parent_module():
+    """The head is matched even when the WiDiT is a submodule (as in a Lightning module)."""
+    legacy, _ = _legacy_state_and_config(2)
+    parent_old = nn.ModuleDict({"model": legacy})
+    parent_new = nn.ModuleDict({"model": _small_widit(2)})
+    parent_new.load_state_dict(parent_old.state_dict())
+    assert parent_new["model"].output_head == "linear"
+
+
+def test_widit_conv_state_dict_loads_into_linear_model_and_head_channels():
+    torch.manual_seed(0)
+    conv = WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2, head_channels=8)
+    with torch.no_grad():
+        for parameter in conv.parameters():
+            parameter.normal_(0, 0.05)
+    for target in (
+        WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2, output_head="linear"),
+        WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2, head_channels=16),
+    ):
+        target.load_state_dict(conv.state_dict())
+        assert target.output_head == "conv"
+        assert target.head_channels == 8
+        assert target.config["head_channels"] == 8
+        x, t, cond = _rand_2d(h=8, w=8)
+        with torch.no_grad():
+            torch.testing.assert_close(target(x, t, conditioned=cond), conv(x, t, conditioned=cond))
+
+
+def test_widit_matching_state_dict_keeps_head_and_ignores_unrelated():
+    model = _small_widit(2)
+    head = model.final
+    model.load_state_dict(_small_widit(2).state_dict())
+    assert model.final is head  # same head kind and channels: not rebuilt
+    # A state dict without the final layer (e.g. a partial, non-strict load) leaves the head alone.
+    partial = {k: v for k, v in model.state_dict().items() if not k.startswith(("final.", "output_conv."))}
+    model.load_state_dict(partial, strict=False)
+    assert model.final is head
+    linear = _small_widit(2, output_head="linear")
+    linear_head = linear.final
+    linear.load_state_dict(_small_widit(2, output_head="linear").state_dict())
+    assert linear.final is linear_head
+
+
+def test_widit_save_and_load_roundtrip_conv_head(tmp_path):
+    torch.manual_seed(0)
+    model = _small_widit(3)
+    path = tmp_path / "conv.pt"
+    model.save(path)
+    loaded = WiDiT.load(path)
+    assert loaded.config == model.config
+    assert loaded.output_head == "conv"
+    x, t, cond = _rand_3d(d=4, h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(x, t, conditioned=cond), model(x, t, conditioned=cond))
+
+
+def test_widit_conv_head_flip_average_runs():
+    model = _small_widit(2).eval()
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        assert model(x, t, conditioned=cond, flip_average="all").shape == (x.shape[0], 2, 8, 8)

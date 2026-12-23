@@ -28,7 +28,10 @@ class ModelBase(nn.Module, ABC):
     def load(cls, path: str, map_location="cpu"):
         """Load model and weights from file."""
         checkpoint = torch.load(path, map_location=map_location)
-        config = checkpoint["config"]
+        config = dict(checkpoint["config"])
+        if cls is WiDiT:
+            # Checkpoints saved before the convolutional output head existed used the linear head.
+            config.setdefault("output_head", "linear")
         model = cls(**config)
         model.load_state_dict(checkpoint["model_state"])
         return model
@@ -41,6 +44,21 @@ class WiDiT(ModelBase):
     If `use_conditioning=True`, the model expects an additional conditioning image/volume
     and uses two PatchEmbed streams concatenated along the token channel.
     If `use_conditioning=False`, only the main input stream is used.
+
+    The output head maps each token back to a patch of pixels or voxels:
+
+    * ``output_head="conv"`` (default): the final layer predicts `head_channels` features
+      for every pixel or voxel of the patch, which are rearranged onto the full-resolution
+      grid and passed through two 3x3 (3x3x3) convolutions to give the output. The
+      convolutions mix neighbouring pixels across patch boundaries, so the model does not
+      produce the period-`patch_size` checkerboard of the linear head.
+    * ``output_head="linear"``: the original head, which maps each token linearly to the
+      output values of its patch and rearranges them. Each position within a patch has its
+      own weights, and nothing mixes values across patch boundaries afterwards, so any
+      systematic difference between positions appears as a checkerboard.
+
+    Checkpoints saved with the linear head load into the linear head automatically, whether
+    through `WiDiT.load` or `load_state_dict`.
     """
 
     def __init__(
@@ -58,6 +76,8 @@ class WiDiT(ModelBase):
         use_conditioning: bool = True,
         use_flash_attention: bool = True,
         timestep_embed_dim: int | None = None,
+        output_head: str = "conv",
+        head_channels: int = 32,
         **kwargs,
     ):
         super().__init__()
@@ -78,6 +98,8 @@ class WiDiT(ModelBase):
             use_conditioning=use_conditioning,
             use_flash_attention=use_flash_attention,
             timestep_embed_dim=resolved_timestep_embed_dim,
+            output_head=output_head,
+            head_channels=head_channels,
         )
 
         assert spatial_dim in (2, 3), f"spatial_dim must be 2 or 3, got {spatial_dim}"
@@ -152,15 +174,77 @@ class WiDiT(ModelBase):
         ])
 
         # Final projection head (equal patch per axis enforced in unpatchify)
-        patch_scalar = self.patch_size_per_axis[0]
-        self.final = WiDiTFinalLayer(
-            hidden_size=hidden_size,
-            patch_size=patch_scalar,
-            out_channels=self.out_channels,
-            spatial_dim=self.spatial_dim,
-        )
+        self.hidden_size = hidden_size
+        self._build_head(output_head, head_channels)
 
         self.init_weights()
+
+        # Let checkpoints saved with a different output head load into this model.
+        self._register_load_state_dict_pre_hook(self._match_head_to_state_dict)
+
+    def _build_head(self, output_head: str, head_channels: int) -> None:
+        """Create the final layer, and for the convolutional head the convolutions after it."""
+        if output_head not in ("linear", "conv"):
+            raise ValueError(f"output_head must be 'linear' or 'conv', got {output_head!r}")
+        if output_head == "conv":
+            assert head_channels > 0, f"head_channels must be positive, got {head_channels}"
+
+        self.output_head = output_head
+        self.head_channels = head_channels
+        self.config["output_head"] = output_head
+        self.config["head_channels"] = head_channels
+
+        final_channels = self.out_channels if output_head == "linear" else head_channels
+        self.final = WiDiTFinalLayer(
+            hidden_size=self.hidden_size,
+            patch_size=self.patch_size_per_axis[0],
+            out_channels=final_channels,
+            spatial_dim=self.spatial_dim,
+        )
+        self.final.init_weights()
+
+        self.output_conv = None
+        if output_head == "conv":
+            Conv = get_conv(self.spatial_dim)
+            self.output_conv = nn.Sequential(
+                Conv(head_channels, head_channels, kernel_size=3, padding=1),
+                nn.GELU(),
+                Conv(head_channels, self.out_channels, kernel_size=3, padding=1),
+            )
+            self._init_output_conv()
+
+    def _init_output_conv(self) -> None:
+        """Default (Kaiming) weights and zero biases.
+
+        The final layer is zero-initialised (adaLN-Zero), so the head's features, and hence the
+        model's output, start at zero; the convolutions are not zeroed, so gradients still reach
+        the final layer. Because every position within a patch starts with the same (zero)
+        weights, the head also starts free of any checkerboard (as in ICNR initialisation).
+        """
+        for module in self.output_conv:
+            if isinstance(module, (nn.Conv2d, nn.Conv3d)):
+                module.reset_parameters()
+                nn.init.constant_(module.bias, 0)
+
+    def _match_head_to_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ) -> None:
+        """Rebuild the output head to match a state dict saved with the other kind of head."""
+        weight = state_dict.get(prefix + "final.linear.weight")
+        if weight is None:
+            return
+        patch_volume = self.patch_size_per_axis[0] ** self.spatial_dim
+        if any(key.startswith(prefix + "output_conv.") for key in state_dict):
+            output_head, head_channels = "conv", weight.shape[0] // patch_volume
+        else:
+            output_head, head_channels = "linear", self.head_channels
+        if output_head == self.output_head and (output_head == "linear" or head_channels == self.head_channels):
+            return
+        reference = self.final.linear.weight
+        self._build_head(output_head, head_channels)
+        self.final.to(device=reference.device, dtype=reference.dtype)
+        if self.output_conv is not None:
+            self.output_conv.to(device=reference.device, dtype=reference.dtype)
 
     def init_weights(self) -> None:
         def _xavier_linear(module: nn.Module) -> None:
@@ -178,12 +262,15 @@ class WiDiT(ModelBase):
         for block in self.blocks:
             block.init_weights()
         self.final.init_weights()
+        if self.output_conv is not None:
+            self._init_output_conv()
 
     def _unpatchify(self, token_tensor: torch.Tensor, spatial_sizes: tuple[int, ...]) -> torch.Tensor:
         batch_size, num_tokens, last_dim = token_tensor.shape
         patch_sizes = self.patch_size_per_axis
-        out_channels = self.out_channels
         k = self.spatial_dim
+        # The linear head gives the output channels; the convolutional head gives head_channels features.
+        out_channels = self.out_channels if self.output_conv is None else self.head_channels
 
         assert all(p == patch_sizes[0] for p in patch_sizes), "unpatchify assumes equal patch along each axis"
         patch_scalar = patch_sizes[0]
@@ -313,8 +400,11 @@ class WiDiT(ModelBase):
             tokens = block(tokens, timestep_embedding, *token_grid_sizes)
 
         # Head & unpatchify
-        out_tokens = self.final(tokens, timestep_embedding)                 # (N, T, p^k * out_channels)
-        return self._unpatchify(out_tokens, spatial_sizes)
+        out_tokens = self.final(tokens, timestep_embedding)                 # (N, T, p^k * channels)
+        output = self._unpatchify(out_tokens, spatial_sizes)
+        if self.output_conv is not None:
+            output = self.output_conv(output)                               # mixes across patch boundaries
+        return output
 
     pass
 

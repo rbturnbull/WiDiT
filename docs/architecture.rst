@@ -134,7 +134,7 @@ the same resolution. In conditional diffusion, ``x_t`` and ``y`` are
 concatenated along the channel dimension before the first convolution.
 
 The timestep embedding is projected separately for each stage and added to
-its features (purple **+t** badges in the diagram).
+its features (purple :math:`e_t` badges in the diagram).
 
 .. image:: ./static/img/unet-architecture.png
    :alt: U-Net architecture diagram
