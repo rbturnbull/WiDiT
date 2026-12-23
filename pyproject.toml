@@ -1,40 +1,43 @@
-[tool.poetry]
+[project]
 name = "WiDiT"
-version = "0.1.15"
+version = "0.2.0"
 description = "Windowed Diffusion Transformer in 2D and 3D"
-authors = ["Robert Turnbull <robert.turnbull@unimelb.edu.au>"]
+authors = [{ name = "Robert Turnbull", email = "robert.turnbull@unimelb.edu.au" }]
 license = "Apache-2.0"
 readme = "README.rst"
-repository = "https://github.com/rbturnbull/widit/"
-documentation = "https://rbturnbull.github.io/widit"
-homepage = "https://github.com/rbturnbull/widit/"
+requires-python = ">=3.10,<3.15"
 keywords = ["pytorch", "deep learning", "transformer"]
 # For classifiers see https://pypi.org/classifiers/
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
     "Intended Audience :: Science/Research",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Scientific/Engineering :: Artificial Intelligence"
 ]
+dependencies = [
+    "torch>=2.2.0",
+]
 
-[tool.poetry.dependencies]
-python = ">=3.10,<3.15"
-torch = ">=2.2.0"
+[project.urls]
+Homepage = "https://github.com/rbturnbull/widit/"
+Repository = "https://github.com/rbturnbull/widit/"
+Documentation = "https://rbturnbull.github.io/widit"
 
-[tool.poetry.group.dev.dependencies]
-pytest = ">=6.2.5"
-ipython = ">=8.1.1"
-ipykernel = ">=6.6.1"
-coverage = ">=5.5"
-autopep8 = ">=1.5.7"
-Sphinx = ">=5.0.0"
-nbsphinx = ">=0.8.7"
-sphinx-rtd-theme = ">=1.0.0"
-sphinx-autobuild = ">=2021.3.14"
-myst-parser = ">=0.15.2"
-pre-commit = ">=2.15.0"
-sphinx-copybutton = ">=0.4.0"
-black = ">=21.10b0"
+[dependency-groups]
+dev = [
+    "pytest>=6.2.5",
+    "ipython>=8.1.1",
+    "ipykernel>=6.6.1",
+    "coverage>=5.5",
+    "autopep8>=1.5.7",
+    "Sphinx>=5.0.0",
+    "nbsphinx>=0.8.7",
+    "sphinx-rtd-theme>=1.0.0",
+    "sphinx-autobuild>=2021.3.14",
+    "myst-parser>=0.15.2",
+    "pre-commit>=2.15.0",
+    "sphinx-copybutton>=0.4.0",
+    "black>=21.10b0",
+]
 
 [tool.pytest.ini_options]
 minversion = "6.0"
@@ -42,6 +45,10 @@ testpaths = [
     "tests",
 ]
 
+[tool.uv.build-backend]
+module-name = "widit"
+module-root = ""
+
 [build-system]
-requires = ["poetry-core>=1.0.0"]
-build-backend = "poetry.core.masonry.api"
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"

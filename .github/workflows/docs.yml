@@ -24,28 +24,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install poetry
-        run: pipx install poetry
-
-      - name: Initialise Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Install uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
-          cache: poetry
+          enable-cache: true
 
-      - name: Install dependencies for Python ${{ matrix.python-version }}
-        run: |
-          poetry env use "${{ matrix.python-version }}"
-          poetry install
+      - name: Install dependencies
+        run: uv sync --locked
 
       - name: Build Sphinx docs
-        run: poetry run sphinx-build -b html docs gh-pages
+        run: uv run sphinx-build -b html docs gh-pages
 
       - name: Run tests and generate coverage report
         run: |
-          poetry run coverage run -m pytest
-          echo "COVERAGE=$(poetry run coverage report --precision 2 | grep TOTAL | tr -s ' ' | cut -f 4 -d " ")" >> $GITHUB_ENV
-          poetry run coverage html --directory gh-pages/coverage
+          uv run coverage run -m pytest
+          echo "COVERAGE=$(uv run coverage report --precision 2 | grep TOTAL | tr -s ' ' | cut -f 4 -d " ")" >> $GITHUB_ENV
+          uv run coverage html --directory gh-pages/coverage
           rm -f gh-pages/coverage/.gitignore
 
       - name: Setup Pages
