@@ -179,9 +179,6 @@ class WiDiT(ModelBase):
 
         self.init_weights()
 
-        # Let checkpoints saved with a different output head load into this model.
-        self._register_load_state_dict_pre_hook(self._match_head_to_state_dict)
-
     def _build_head(self, output_head: str, head_channels: int) -> None:
         """Create the final layer, and for the convolutional head the convolutions after it."""
         if output_head not in ("linear", "conv"):
@@ -226,9 +223,21 @@ class WiDiT(ModelBase):
                 module.reset_parameters()
                 nn.init.constant_(module.bias, 0)
 
-    def _match_head_to_state_dict(
+    def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
     ) -> None:
+        """Let checkpoints saved with a different output head load into this model.
+
+        This overrides the nn.Module method rather than registering a load_state_dict pre-hook:
+        a hook bound to this model would make a reference cycle, so a model would not be freed
+        when deleted until the garbage collector next ran.
+        """
+        self._match_head_to_state_dict(state_dict, prefix)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    def _match_head_to_state_dict(self, state_dict, prefix: str) -> None:
         """Rebuild the output head to match a state dict saved with the other kind of head."""
         weight = state_dict.get(prefix + "final.linear.weight")
         if weight is None:

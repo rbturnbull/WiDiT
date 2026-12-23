@@ -754,3 +754,24 @@ def test_widit_conv_head_flip_average_runs():
     x, t, cond = _rand_2d(h=8, w=8)
     with torch.no_grad():
         assert model(x, t, conditioned=cond, flip_average="all").shape == (x.shape[0], 2, 8, 8)
+
+
+@pytest.mark.parametrize("output_head", ["linear", "conv"])
+def test_widit_freed_when_deleted(output_head):
+    """A deleted model is freed at once, without waiting for the garbage collector.
+
+    A reference cycle (such as a load_state_dict hook bound to the model) would keep large
+    models and their gradients in memory between tests, and ran CI runners out of memory.
+    """
+    import gc
+    import weakref
+
+    gc.disable()
+    try:
+        model = _small_widit(2, output_head=output_head)
+        model.load_state_dict(_small_widit(2, output_head="linear").state_dict())
+        ref = weakref.ref(model)
+        del model
+        assert ref() is None
+    finally:
+        gc.enable()
