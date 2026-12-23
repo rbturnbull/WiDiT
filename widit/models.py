@@ -45,20 +45,29 @@ class WiDiT(ModelBase):
     and uses two PatchEmbed streams concatenated along the token channel.
     If `use_conditioning=False`, only the main input stream is used.
 
-    The output head maps each token back to a patch of pixels or voxels:
+    The output head maps the tokens back to the full-resolution grid:
 
-    * ``output_head="conv"`` (default): the final layer predicts `head_channels` features
-      for every pixel or voxel of the patch, which are rearranged onto the full-resolution
-      grid and passed through two 3x3 (3x3x3) convolutions to give the output. The
-      convolutions mix neighbouring pixels across patch boundaries, so the model does not
-      produce the period-`patch_size` checkerboard of the linear head.
+    * ``output_head="upsample"`` (default): the final layer predicts `head_channels` features
+      per token, the same for every pixel or voxel of its patch. The token grid of features
+      is upsampled to full resolution by linear interpolation (bilinear or trilinear) and
+      passed through two 3x3 (3x3x3) convolutions to give the output. No weight depends on
+      the position within a patch, so the head cannot produce a fixed pattern with the
+      period of the patch grid: for a patch size of 2, linear interpolation has zero
+      response at the period-2 frequency, and the convolutions are shift-invariant
+      ("resize-convolution", Odena et al. 2016, "Deconvolution and checkerboard artifacts").
+    * ``output_head="conv"``: the final layer predicts `head_channels` features for every
+      pixel or voxel of the patch, which are rearranged onto the full-resolution grid and
+      passed through the same two convolutions. Each position within a patch still has its
+      own weights in the final layer, so the convolutions only blur a checkerboard, and in
+      practice one appears.
     * ``output_head="linear"``: the original head, which maps each token linearly to the
       output values of its patch and rearranges them. Each position within a patch has its
       own weights, and nothing mixes values across patch boundaries afterwards, so any
       systematic difference between positions appears as a checkerboard.
 
-    Checkpoints saved with the linear head load into the linear head automatically, whether
-    through `WiDiT.load` or `load_state_dict`.
+    Checkpoints saved with any head load into that head automatically, whether through
+    `WiDiT.load` or `load_state_dict`; checkpoints saved before the `output_head` option
+    existed load into the linear head.
     """
 
     def __init__(
@@ -76,7 +85,7 @@ class WiDiT(ModelBase):
         use_conditioning: bool = True,
         use_flash_attention: bool = True,
         timestep_embed_dim: int | None = None,
-        output_head: str = "conv",
+        output_head: str = "upsample",
         head_channels: int = 32,
         **kwargs,
     ):
@@ -181,9 +190,9 @@ class WiDiT(ModelBase):
 
     def _build_head(self, output_head: str, head_channels: int) -> None:
         """Create the final layer, and for the convolutional head the convolutions after it."""
-        if output_head not in ("linear", "conv"):
-            raise ValueError(f"output_head must be 'linear' or 'conv', got {output_head!r}")
-        if output_head == "conv":
+        if output_head not in OUTPUT_HEADS:
+            raise ValueError(f"output_head must be one of {OUTPUT_HEADS}, got {output_head!r}")
+        if output_head != "linear":
             assert head_channels > 0, f"head_channels must be positive, got {head_channels}"
 
         self.output_head = output_head
@@ -194,14 +203,15 @@ class WiDiT(ModelBase):
         final_channels = self.out_channels if output_head == "linear" else head_channels
         self.final = WiDiTFinalLayer(
             hidden_size=self.hidden_size,
-            patch_size=self.patch_size_per_axis[0],
+            # The upsample head predicts one set of features per token, shared by its whole patch
+            patch_size=1 if output_head == "upsample" else self.patch_size_per_axis[0],
             out_channels=final_channels,
             spatial_dim=self.spatial_dim,
         )
         self.final.init_weights()
 
         self.output_conv = None
-        if output_head == "conv":
+        if output_head != "linear":
             Conv = get_conv(self.spatial_dim)
             self.output_conv = nn.Sequential(
                 Conv(head_channels, head_channels, kernel_size=3, padding=1),
@@ -243,10 +253,17 @@ class WiDiT(ModelBase):
         if weight is None:
             return
         patch_volume = self.patch_size_per_axis[0] ** self.spatial_dim
-        if any(key.startswith(prefix + "output_conv.") for key in state_dict):
-            output_head, head_channels = "conv", weight.shape[0] // patch_volume
-        else:
+        conv_weight = state_dict.get(prefix + "output_conv.0.weight")
+        if conv_weight is None:
             output_head, head_channels = "linear", self.head_channels
+        else:
+            # Both convolutional heads feed `head_channels` features to the convolutions; the
+            # upsample head's final layer gives them once per token, the conv head's once per
+            # pixel or voxel of the patch.
+            head_channels = conv_weight.shape[1]
+            output_head = "upsample" if weight.shape[0] == head_channels else "conv"
+            if patch_volume == 1:  # the two heads are then identical
+                output_head = self.output_head if self.output_head != "linear" else "upsample"
         if output_head == self.output_head and (output_head == "linear" or head_channels == self.head_channels):
             return
         reference = self.final.linear.weight
@@ -278,7 +295,7 @@ class WiDiT(ModelBase):
         batch_size, num_tokens, last_dim = token_tensor.shape
         patch_sizes = self.patch_size_per_axis
         k = self.spatial_dim
-        # The linear head gives the output channels; the convolutional head gives head_channels features.
+        # The linear head gives the output channels; the conv head gives head_channels features.
         out_channels = self.out_channels if self.output_conv is None else self.head_channels
 
         assert all(p == patch_sizes[0] for p in patch_sizes), "unpatchify assumes equal patch along each axis"
@@ -410,12 +427,29 @@ class WiDiT(ModelBase):
 
         # Head & unpatchify
         out_tokens = self.final(tokens, timestep_embedding)                 # (N, T, p^k * channels)
-        output = self._unpatchify(out_tokens, spatial_sizes)
+        if self.output_head == "upsample":
+            output = self._upsample_tokens(out_tokens, token_grid_sizes)    # (N, head_channels, *spatial)
+        else:
+            output = self._unpatchify(out_tokens, spatial_sizes)
         if self.output_conv is not None:
             output = self.output_conv(output)                               # mixes across patch boundaries
         return output
 
+    def _upsample_tokens(self, token_tensor: torch.Tensor, token_grid_sizes: tuple[int, ...]) -> torch.Tensor:
+        """Arrange per-token features on the token grid and interpolate them to full resolution."""
+        batch_size, _, channels = token_tensor.shape
+        grid = token_tensor.transpose(1, 2).reshape(batch_size, channels, *token_grid_sizes)
+        return F.interpolate(
+            grid,
+            scale_factor=self.patch_size_per_axis[0],
+            mode="trilinear" if self.spatial_dim == 3 else "bilinear",
+            align_corners=False,
+        )
+
     pass
+
+
+OUTPUT_HEADS = ("upsample", "conv", "linear")
 
 
 def get_conv(spatial_dim: int):

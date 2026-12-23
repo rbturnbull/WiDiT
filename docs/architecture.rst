@@ -93,13 +93,43 @@ Each preset exists for both dimensions, for example ``WiDiT2D_B`` and
 ``WiDiT3D_B``. The 2D and 3D versions have almost the same number of
 parameters.
 
+Output head
+-----------
+
+The output head maps the tokens back to the full-resolution grid. It is set by
+``output_head``:
+
+``"upsample"`` (default)
+    The final layer predicts ``head_channels`` features per token (32 by
+    default). The grid of token features is upsampled to full resolution by
+    linear interpolation (bilinear in 2D, trilinear in 3D) and passed through
+    two 3×3 (3×3×3) convolutions. No weight depends on the position within a
+    patch, so the head cannot produce a fixed pattern with the period of the
+    patch grid ("resize-convolution", Odena et al., 2016).
+
+``"conv"``
+    The final layer predicts ``head_channels`` features for each pixel of the
+    patch; these are rearranged onto the full-resolution grid and passed
+    through the same two convolutions. The final layer still has separate
+    weights for each position in the patch, so the convolutions only blur any
+    checkerboard.
+
+``"linear"``
+    The original head: each token is mapped linearly to the output values of
+    its patch.
+
+Checkpoints load into the head they were saved with, through ``WiDiT.load``
+or ``load_state_dict``. Checkpoints saved before ``output_head`` existed load
+into the linear head.
+
 Flip averaging
 --------------
 
-The output layer predicts each patch of ``p^k`` pixels with separate weights
-for each position in the patch. A trained model can therefore add a small
-fixed offset to each position, which shows up as a period-``p`` checkerboard,
-most visibly in diffusion sampling, where the offset is added at every step.
+With the ``"linear"`` or ``"conv"`` head, the output layer predicts each patch
+of ``p^k`` pixels with separate weights for each position in the patch. A
+trained model can therefore add a small fixed offset to each position, which
+shows up as a period-``p`` checkerboard, most visibly in diffusion sampling,
+where the offset is added at every step.
 
 At inference, ``flip_average`` cancels it without retraining or changing the
 checkpoint:
