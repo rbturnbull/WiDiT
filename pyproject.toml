@@ -1,6 +1,6 @@
 [project]
 name = "WiDiT"
-version = "0.2.0"
+version = "0.2.1"
 description = "Windowed Diffusion Transformer in 2D and 3D"
 authors = [{ name = "Robert Turnbull", email = "robert.turnbull@unimelb.edu.au" }]
 license = "Apache-2.0"
