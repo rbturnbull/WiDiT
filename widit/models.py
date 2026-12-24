@@ -47,7 +47,16 @@ class WiDiT(ModelBase):
 
     The output head maps the tokens back to the full-resolution grid:
 
-    * ``output_head="upsample"`` (default): the final layer predicts `head_channels` features
+    * ``output_head="skip"`` (default): the upsample head below, with the model's full-resolution
+      input (the input image and, with conditioning, the conditioning image) concatenated to the
+      upsampled features before the two convolutions. The convolutions can then read fine-scale
+      content, such as the noise a diffusion model must predict at every frequency, directly
+      from the input, as the last layers of a U-Net do through its skip connections, rather
+      than reconstruct it from the token grid. Every path to the output is shift-invariant at
+      full resolution or passes through the interpolated token grid, so the head still has no
+      parameter tied to the position within a patch. The weights from the input channels start
+      at zero, so the output still starts at zero.
+    * ``output_head="upsample"``: the final layer predicts `head_channels` features
       per token, the same for every pixel or voxel of its patch. The token grid of features
       is upsampled to full resolution by linear interpolation (bilinear or trilinear) and
       passed through two 3x3 (3x3x3) convolutions to give the output. No weight depends on
@@ -85,7 +94,7 @@ class WiDiT(ModelBase):
         use_conditioning: bool = True,
         use_flash_attention: bool = True,
         timestep_embed_dim: int | None = None,
-        output_head: str = "upsample",
+        output_head: str = "skip",
         head_channels: int = 32,
         **kwargs,
     ):
@@ -188,8 +197,13 @@ class WiDiT(ModelBase):
 
         self.init_weights()
 
+    @property
+    def skip_channels(self) -> int:
+        """Channels of the full-resolution input that the skip head concatenates to its features."""
+        return self.in_channels * (2 if self.use_conditioning else 1)
+
     def _build_head(self, output_head: str, head_channels: int) -> None:
-        """Create the final layer, and for the convolutional head the convolutions after it."""
+        """Create the final layer, and for the convolutional heads the convolutions after it."""
         if output_head not in OUTPUT_HEADS:
             raise ValueError(f"output_head must be one of {OUTPUT_HEADS}, got {output_head!r}")
         if output_head != "linear":
@@ -203,8 +217,8 @@ class WiDiT(ModelBase):
         final_channels = self.out_channels if output_head == "linear" else head_channels
         self.final = WiDiTFinalLayer(
             hidden_size=self.hidden_size,
-            # The upsample head predicts one set of features per token, shared by its whole patch
-            patch_size=1 if output_head == "upsample" else self.patch_size_per_axis[0],
+            # The upsample and skip heads predict one set of features per token, shared by its whole patch
+            patch_size=1 if output_head in ("upsample", "skip") else self.patch_size_per_axis[0],
             out_channels=final_channels,
             spatial_dim=self.spatial_dim,
         )
@@ -213,8 +227,9 @@ class WiDiT(ModelBase):
         self.output_conv = None
         if output_head != "linear":
             Conv = get_conv(self.spatial_dim)
+            conv_in = head_channels + (self.skip_channels if output_head == "skip" else 0)
             self.output_conv = nn.Sequential(
-                Conv(head_channels, head_channels, kernel_size=3, padding=1),
+                Conv(conv_in, head_channels, kernel_size=3, padding=1),
                 nn.GELU(),
                 Conv(head_channels, self.out_channels, kernel_size=3, padding=1),
             )
@@ -227,11 +242,16 @@ class WiDiT(ModelBase):
         model's output, start at zero; the convolutions are not zeroed, so gradients still reach
         the final layer. Because every position within a patch starts with the same (zero)
         weights, the head also starts free of any checkerboard (as in ICNR initialisation).
+        The skip head's weights from the input channels start at zero too, so its output also starts
+        at zero; they still receive gradients, because the second convolution is not zeroed.
         """
         for module in self.output_conv:
             if isinstance(module, (nn.Conv2d, nn.Conv3d)):
                 module.reset_parameters()
                 nn.init.constant_(module.bias, 0)
+        if self.output_head == "skip":
+            with torch.no_grad():
+                self.output_conv[0].weight[:, self.head_channels:].zero_()
 
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -248,7 +268,7 @@ class WiDiT(ModelBase):
         )
 
     def _match_head_to_state_dict(self, state_dict, prefix: str) -> None:
-        """Rebuild the output head to match a state dict saved with the other kind of head."""
+        """Rebuild the output head to match a state dict saved with another kind of head."""
         weight = state_dict.get(prefix + "final.linear.weight")
         if weight is None:
             return
@@ -257,13 +277,17 @@ class WiDiT(ModelBase):
         if conv_weight is None:
             output_head, head_channels = "linear", self.head_channels
         else:
-            # Both convolutional heads feed `head_channels` features to the convolutions; the
-            # upsample head's final layer gives them once per token, the conv head's once per
-            # pixel or voxel of the patch.
-            head_channels = conv_weight.shape[1]
-            output_head = "upsample" if weight.shape[0] == head_channels else "conv"
-            if patch_volume == 1:  # the two heads are then identical
-                output_head = self.output_head if self.output_head != "linear" else "upsample"
+            # The final layer gives `head_channels` features once per token (upsample and skip heads)
+            # or once per pixel or voxel of the patch (conv head). The first convolution takes those
+            # features, plus the full-resolution input for the skip head.
+            final_channels, conv_in = weight.shape[0], conv_weight.shape[1]
+            if conv_in == final_channels + self.skip_channels:
+                output_head, head_channels = "skip", final_channels
+            else:
+                head_channels = conv_in
+                output_head = "upsample" if final_channels == head_channels else "conv"
+                if patch_volume == 1:  # the upsample and conv heads are then identical
+                    output_head = self.output_head if self.output_head in ("upsample", "conv") else "upsample"
         if output_head == self.output_head and (output_head == "linear" or head_channels == self.head_channels):
             return
         reference = self.final.linear.weight
@@ -427,10 +451,14 @@ class WiDiT(ModelBase):
 
         # Head & unpatchify
         out_tokens = self.final(tokens, timestep_embedding)                 # (N, T, p^k * channels)
-        if self.output_head == "upsample":
+        if self.output_head in ("upsample", "skip"):
             output = self._upsample_tokens(out_tokens, token_grid_sizes)    # (N, head_channels, *spatial)
         else:
             output = self._unpatchify(out_tokens, spatial_sizes)
+        if self.output_head == "skip":
+            # The full-resolution input, read directly by the convolutions
+            skip = [input_tensor, conditioned] if self.use_conditioning else [input_tensor]
+            output = torch.cat([output, *skip], dim=1)                      # (N, head_channels + skip, *spatial)
         if self.output_conv is not None:
             output = self.output_conv(output)                               # mixes across patch boundaries
         return output
@@ -449,7 +477,7 @@ class WiDiT(ModelBase):
     pass
 
 
-OUTPUT_HEADS = ("upsample", "conv", "linear")
+OUTPUT_HEADS = ("skip", "upsample", "conv", "linear")
 
 
 def get_conv(spatial_dim: int):

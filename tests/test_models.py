@@ -611,10 +611,29 @@ def _inputs(spatial_dim, size=8):
 
 
 @pytest.mark.parametrize("spatial_dim", [2, 3])
-def test_widit_upsample_head_is_default_and_shapes(spatial_dim):
-    model = WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=2, num_heads=2, window_size=4, out_channels=2)
+@pytest.mark.parametrize("use_conditioning", [True, False])
+def test_widit_skip_head_is_default_and_shapes(spatial_dim, use_conditioning):
+    model = WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=2, num_heads=2, window_size=4, out_channels=2,
+                  use_conditioning=use_conditioning)
+    assert model.output_head == "skip"
+    assert model.config["output_head"] == "skip"
+    assert model.config["head_channels"] == 32
+    # One set of features per token, plus the full-resolution input (and conditioning image).
+    assert model.final.linear.out_features == 32
+    assert model.skip_channels == (2 if use_conditioning else 1)
+    assert model.output_conv[0].in_channels == 32 + model.skip_channels
+    assert model.output_conv[-1].out_channels == 2
+    x, t, cond = _rand_2d(h=8, w=12) if spatial_dim == 2 else _rand_3d(d=4, h=8, w=12)
+    kwargs = {"conditioned": cond} if use_conditioning else {}
+    out = _randomise(model)(x, t, **kwargs)
+    assert out.shape == (x.shape[0], 2, *x.shape[2:])
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_upsample_head_shapes(spatial_dim):
+    model = WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=2, num_heads=2, window_size=4, out_channels=2,
+                  output_head="upsample")
     assert model.output_head == "upsample"
-    assert model.config["output_head"] == "upsample"
     assert model.config["head_channels"] == 32
     # One set of features per token: no weight depends on the position within a patch.
     assert model.final.linear.out_features == 32
@@ -646,9 +665,10 @@ def test_widit_rejects_unknown_output_head():
         _small_widit(2, output_head="deconv")
 
 
-@pytest.mark.parametrize("output_head", ["upsample", "conv"])
+@pytest.mark.parametrize("output_head", ["skip", "upsample", "conv"])
 def test_widit_convolutional_heads_start_at_zero_and_train(output_head):
-    """adaLN-Zero: the output starts at zero, but gradients still reach the final layer."""
+    """adaLN-Zero: the output starts at zero, but gradients still reach the final layer (and, for
+    the skip head, the zero-initialised weights from the input)."""
     torch.manual_seed(0)
     model = _small_widit(2, output_head=output_head)
     x, t, cond = _rand_2d(h=8, w=8)
@@ -657,6 +677,16 @@ def test_widit_convolutional_heads_start_at_zero_and_train(output_head):
     (out - 1).pow(2).mean().backward()
     assert model.final.linear.weight.grad.abs().sum() > 0
     assert all(conv.bias.abs().sum() == 0 for conv in model.output_conv if isinstance(conv, nn.Conv2d))
+    if output_head == "skip":
+        first = model.output_conv[0]
+        assert first.weight[:, model.head_channels:].abs().sum() == 0
+        assert first.weight.grad[:, model.head_channels:].abs().sum() > 0
+
+
+def test_widit_reinitialising_skip_head_zeroes_input_weights():
+    model = _randomise(_small_widit(2, output_head="skip"))
+    model.init_weights()
+    assert model.output_conv[0].weight[:, model.head_channels:].abs().sum() == 0
 
 
 def _alternating(volume, spatial_dim):
@@ -706,6 +736,66 @@ def test_widit_conv_head_passes_per_position_offsets_as_checkerboard(spatial_dim
     assert upsample_pattern < 1e-6
 
 
+def _period_two_power(image, spatial_dim):
+    """Fraction of the interior's power at the period-2 frequencies (all axes alternating, or any one)."""
+    interior = image[(..., *[slice(4, -4)] * spatial_dim)].double()
+    interior = interior - interior.mean(dim=tuple(range(-spatial_dim, 0)), keepdim=True)
+    spectrum = torch.fft.fftn(interior, dim=tuple(range(-spatial_dim, 0))).abs() ** 2
+    sizes = interior.shape[-spatial_dim:]
+    nyquist = [s // 2 for s in sizes]
+    total = spectrum.sum()
+    power = 0.0
+    for mask in range(1, 2 ** spatial_dim):
+        index = tuple(nyquist[a] if mask >> a & 1 else 0 for a in range(spatial_dim))
+        power += spectrum[(..., *index)].sum()
+    return (power / total).item()
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_skip_head_reproduces_period_two_detail_of_its_input(spatial_dim):
+    """What the skip head is for: a diffusion model must predict the noise at every frequency,
+    including the period-2 one. The skip head's convolutions see the full-resolution input, so
+    even with no help from the transformer (final layer zero) the output can carry the input's
+    period-2 detail. The upsample head without the transformer gives exactly nothing."""
+    skip = _randomise(_small_widit(spatial_dim, output_head="skip")).eval()
+    upsample = _randomise(_small_widit(spatial_dim, output_head="upsample")).eval()
+    x, t, cond = _inputs(spatial_dim, 16)
+    grids = torch.meshgrid(*[torch.arange(16)] * spatial_dim, indexing="ij")
+    x = ((-1.0) ** sum(grids)).expand_as(x).contiguous()  # a pure period-2 pattern
+    with torch.no_grad():
+        for m in (skip, upsample):
+            m.final.linear.weight.zero_()
+            m.final.linear.bias.zero_()
+            for conv in m.output_conv:
+                if isinstance(conv, (nn.Conv2d, nn.Conv3d)):
+                    conv.weight.normal_(0, 0.3)
+                    conv.bias.zero_()
+        skip_out = skip(x, t, conditioned=cond)
+        upsample_out = upsample(x, t, conditioned=cond)
+    assert torch.count_nonzero(upsample_out) == 0
+    assert _period_two_power(skip_out, spatial_dim) > 0.05
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_skip_path_is_shift_equivariant_at_full_resolution(spatial_dim):
+    """The path from the input through the skip connection knows nothing of the patch grid: shifting
+    the input by one pixel (half a patch) shifts that part of the output by one pixel."""
+    model = _randomise(_small_widit(spatial_dim, output_head="skip")).eval()
+    x, t, cond = _inputs(spatial_dim, 16)
+    with torch.no_grad():
+        model.final.linear.weight.zero_()
+        model.final.linear.bias.zero_()
+        for conv in model.output_conv:
+            if isinstance(conv, (nn.Conv2d, nn.Conv3d)):
+                conv.weight.normal_(0, 0.3)
+        axes = tuple(range(-spatial_dim, 0))
+        shifts = (1,) * spatial_dim
+        out = model(x, t, conditioned=cond)
+        shifted = model(torch.roll(x, shifts, axes), t, conditioned=torch.roll(cond, shifts, axes))
+    interior = (..., *[slice(4, -4)] * spatial_dim)
+    torch.testing.assert_close(shifted[interior], torch.roll(out, shifts, axes)[interior])
+
+
 def test_widit_upsample_head_interpolates_token_features():
     """The head before its convolutions is linear interpolation of the token grid."""
     model = _small_widit(2)
@@ -723,7 +813,9 @@ def test_widit_upsample_head_interpolates_token_features():
 def test_widit_custom_head_channels():
     model = WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, head_channels=8)
     assert model.final.linear.out_features == 8
-    assert model.output_conv[0].in_channels == 8
+    assert model.output_conv[0].in_channels == 8 + model.skip_channels
+    upsample = WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, head_channels=8, output_head="upsample")
+    assert upsample.output_conv[0].in_channels == 8
     conv = WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, head_channels=8, output_head="conv")
     assert conv.final.linear.out_features == 4 * 8
     with pytest.raises(AssertionError):
@@ -751,8 +843,8 @@ def test_widit_legacy_state_dict_loads_into_default_model():
     """Loading an old state dict into a model built with the new default (e.g. by an app that
     constructs the model and then loads weights) switches the head back to linear."""
     legacy, _ = _legacy_state_and_config(2)
-    model = _small_widit(2)
-    assert model.output_head == "upsample"
+    model = _small_widit(2, output_head="skip")
+    assert model.output_head == "skip"
     model.load_state_dict(legacy.state_dict())
     assert model.output_head == "linear"
     assert model.config["output_head"] == "linear"
@@ -771,15 +863,17 @@ def test_widit_state_dict_load_inside_parent_module():
     assert parent_new["model"].output_head == "linear"
 
 
-def _model(output_head, head_channels=8, patch_size=2):
+def _model(output_head, head_channels=8, patch_size=2, use_conditioning=True):
     return WiDiT(
         spatial_dim=2, patch_size=patch_size, hidden_size=32, depth=1, num_heads=2, window_size=4,
-        out_channels=2, output_head=output_head, head_channels=head_channels,
+        out_channels=2, output_head=output_head, head_channels=head_channels, use_conditioning=use_conditioning,
     )
 
 
-@pytest.mark.parametrize("saved_head", ["conv", "upsample"])
-@pytest.mark.parametrize("target_head,target_channels", [("linear", 8), ("conv", 16), ("upsample", 16), ("conv", 8), ("upsample", 8)])
+@pytest.mark.parametrize("saved_head", ["conv", "upsample", "skip"])
+@pytest.mark.parametrize("target_head,target_channels", [
+    ("linear", 8), ("conv", 16), ("upsample", 16), ("skip", 16), ("conv", 8), ("upsample", 8), ("skip", 8),
+])
 def test_widit_state_dict_switches_head(saved_head, target_head, target_channels):
     """A state dict saved with any head loads into a model built with any other head (or other
     head_channels), which is rebuilt to match and gives the saved model's outputs."""
@@ -795,7 +889,34 @@ def test_widit_state_dict_switches_head(saved_head, target_head, target_channels
         torch.testing.assert_close(target(x, t, conditioned=cond), saved(x, t, conditioned=cond))
 
 
-@pytest.mark.parametrize("target_head,expected", [("conv", "conv"), ("upsample", "upsample"), ("linear", "upsample")])
+@pytest.mark.parametrize("saved_head", ["skip", "upsample"])
+@pytest.mark.parametrize("target_head", ["skip", "upsample", "conv", "linear"])
+def test_widit_state_dict_switches_head_without_conditioning(saved_head, target_head):
+    """Without conditioning the skip head takes one input channel; it is still told apart."""
+    saved = _randomise(_model(saved_head, 8, use_conditioning=False))
+    target = _model(target_head, 16, use_conditioning=False)
+    target.load_state_dict(saved.state_dict())
+    assert target.output_head == saved_head
+    x, t, _ = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(target(x, t), saved(x, t))
+
+
+@pytest.mark.parametrize("target_head", ["skip", "upsample", "conv", "linear"])
+def test_widit_patch_size_one_skip_head_is_recognised(target_head):
+    """With a patch size of 1 the skip head still differs from the others, by its input channels."""
+    saved = _randomise(_model("skip", 8, patch_size=1))
+    target = _model(target_head, 8, patch_size=1)
+    target.load_state_dict(saved.state_dict())
+    assert target.output_head == "skip"
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(target(x, t, conditioned=cond), saved(x, t, conditioned=cond))
+
+
+@pytest.mark.parametrize("target_head,expected", [
+    ("conv", "conv"), ("upsample", "upsample"), ("linear", "upsample"), ("skip", "upsample"),
+])
 def test_widit_patch_size_one_heads_are_interchangeable(target_head, expected):
     """With a patch size of 1 the conv and upsample heads have the same weights and outputs."""
     saved = _randomise(_model("upsample", 8, patch_size=1))
@@ -822,7 +943,7 @@ def test_widit_matching_state_dict_keeps_head_and_ignores_unrelated():
     assert linear.final is linear_head
 
 
-@pytest.mark.parametrize("output_head", ["upsample", "conv"])
+@pytest.mark.parametrize("output_head", ["skip", "upsample", "conv"])
 def test_widit_save_and_load_roundtrip_convolutional_heads(tmp_path, output_head):
     model = _randomise(_small_widit(3, output_head=output_head))
     path = tmp_path / "model.pt"
@@ -835,7 +956,7 @@ def test_widit_save_and_load_roundtrip_convolutional_heads(tmp_path, output_head
         torch.testing.assert_close(loaded(x, t, conditioned=cond), model(x, t, conditioned=cond))
 
 
-@pytest.mark.parametrize("output_head", ["upsample", "conv"])
+@pytest.mark.parametrize("output_head", ["skip", "upsample", "conv"])
 def test_widit_convolutional_heads_flip_average_runs(output_head):
     model = _small_widit(2, output_head=output_head).eval()
     x, t, cond = _rand_2d(h=8, w=8)
@@ -843,7 +964,7 @@ def test_widit_convolutional_heads_flip_average_runs(output_head):
         assert model(x, t, conditioned=cond, flip_average="all").shape == (x.shape[0], 2, 8, 8)
 
 
-@pytest.mark.parametrize("output_head", ["linear", "conv", "upsample"])
+@pytest.mark.parametrize("output_head", ["linear", "conv", "upsample", "skip"])
 def test_widit_freed_when_deleted(output_head):
     """A deleted model is freed at once, without waiting for the garbage collector.
 

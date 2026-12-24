@@ -99,13 +99,26 @@ Output head
 The output head maps the tokens back to the full-resolution grid. It is set by
 ``output_head``:
 
-``"upsample"`` (default)
+``"skip"`` (default)
+    The ``"upsample"`` head below, with the model's full-resolution input (the
+    input image and, with conditioning, the conditioning image) concatenated to
+    the upsampled features before the two convolutions. A diffusion model has to
+    predict the noise at every frequency, including the highest, period-2 one.
+    The other heads must reconstruct that from the token grid; through the skip,
+    the convolutions read it directly from the input, as the last layers of a
+    U-Net do through its skip connections. The weights from the input start at
+    zero, so the output starts at zero as with the other heads.
+
+``"upsample"``
     The final layer predicts ``head_channels`` features per token (32 by
     default). The grid of token features is upsampled to full resolution by
     linear interpolation (bilinear in 2D, trilinear in 3D) and passed through
     two 3×3 (3×3×3) convolutions. No weight depends on the position within a
     patch, so the head cannot produce a fixed pattern with the period of the
-    patch grid ("resize-convolution", Odena et al., 2016).
+    patch grid ("resize-convolution", Odena et al., 2016). It still cannot
+    predict period-2 content well, however: the nonlinearity between the
+    convolutions turns the token grid's own frequency into a period-2 harmonic,
+    and a trained diffusion model still shows a checkerboard.
 
 ``"conv"``
     The final layer predicts ``head_channels`` features for each pixel of the
