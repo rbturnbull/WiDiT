@@ -983,3 +983,194 @@ def test_widit_freed_when_deleted(output_head):
         assert ref() is None
     finally:
         gc.enable()
+
+
+# ---- Skip head: linear path and capacity ---------------------------------------------------------
+
+def _skip(head_channels=8, head_layers=1, head_linear=True, spatial_dim=2, use_conditioning=True):
+    return WiDiT(
+        spatial_dim=spatial_dim, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2,
+        output_head="skip", head_channels=head_channels, head_layers=head_layers, head_linear=head_linear,
+        use_conditioning=use_conditioning,
+    )
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_skip_head_has_linear_path_by_default(spatial_dim):
+    model = _small_widit(spatial_dim, output_head="skip")
+    assert model.head_linear and model.config["head_linear"] is True
+    assert model.head_layers == 1 and model.config["head_layers"] == 1
+    Conv = nn.Conv2d if spatial_dim == 2 else nn.Conv3d
+    linear = model.output_linear
+    assert isinstance(linear, Conv)
+    assert linear.kernel_size == (1,) * spatial_dim  # acts on each pixel or voxel alone
+    assert linear.in_channels == model.head_channels + model.skip_channels
+    assert linear.out_channels == 2
+    assert linear.weight.abs().sum() == 0 and linear.bias.abs().sum() == 0
+
+
+@pytest.mark.parametrize("output_head", ["upsample", "conv", "linear"])
+def test_widit_linear_path_only_in_skip_head(output_head):
+    model = _small_widit(2, output_head=output_head)
+    assert model.output_linear is None
+    assert model.head_linear is False and model.config["head_linear"] is False
+    assert not any(key.startswith("output_linear.") for key in model.state_dict())
+
+
+def test_widit_skip_head_without_linear_path():
+    model = _skip(head_linear=False)
+    assert model.output_linear is None
+    assert model.config["head_linear"] is False
+    assert not any(key.startswith("output_linear.") for key in model.state_dict())
+
+
+def test_widit_linear_path_starts_at_zero_and_trains():
+    torch.manual_seed(0)
+    model = _skip()
+    x, t, cond = _rand_2d(h=8, w=8)
+    out = model(x, t, conditioned=cond)
+    assert torch.count_nonzero(out) == 0
+    (out - x).pow(2).mean().backward()
+    assert model.output_linear.weight.grad.abs().sum() > 0
+    assert model.output_linear.bias.grad.abs().sum() > 0
+
+
+def test_widit_reinitialising_skip_head_zeroes_linear_path():
+    model = _randomise(_skip())
+    model.init_weights()
+    assert model.output_linear.weight.abs().sum() == 0
+    assert model.output_linear.bias.abs().sum() == 0
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_linear_path_returns_input_exactly(spatial_dim):
+    """What the linear path is for: at high noise a diffusion model must return (a multiple of) its
+    input. With the linear path this is exact, through any trained state of the rest of the head;
+    the path through the GELU alone can only approximate it."""
+    model = _randomise(_small_widit(spatial_dim, output_head="skip")).eval()
+    x, t, cond = _inputs(spatial_dim, 16)
+    with torch.no_grad():
+        model.final.linear.weight.zero_()
+        model.final.linear.bias.zero_()
+        last = model.output_conv[-1]
+        last.weight.zero_()
+        last.bias.zero_()
+        model.output_linear.weight.zero_()
+        model.output_linear.bias.zero_()
+        model.output_linear.weight[0, model.head_channels] = 1.0  # output channel 0 <- input x
+        out = model(x, t, conditioned=cond)
+    torch.testing.assert_close(out[:, 0], x[:, 0])
+    assert torch.count_nonzero(out[:, 1]) == 0
+
+
+@pytest.mark.parametrize("head_layers", [1, 2, 3])
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_head_layers(spatial_dim, head_layers):
+    model = WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2,
+                  head_channels=16, head_layers=head_layers)
+    Conv = nn.Conv2d if spatial_dim == 2 else nn.Conv3d
+    convs = [m for m in model.output_conv if isinstance(m, Conv)]
+    gelus = [m for m in model.output_conv if isinstance(m, nn.GELU)]
+    assert len(convs) == head_layers + 1
+    assert len(gelus) == head_layers
+    assert all(conv.out_channels == 16 for conv in convs[:-1])
+    assert convs[-1].out_channels == 2
+    assert all(conv.kernel_size == (3,) * spatial_dim for conv in convs)
+    assert isinstance(model.output_conv[-1], Conv)
+    x, t, cond = _inputs(spatial_dim, 8)
+    out = _randomise(model)(x, t, conditioned=cond)
+    assert out.shape == (x.shape[0], 2, *x.shape[2:])
+    with pytest.raises(AssertionError):
+        WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=1, num_heads=2, window_size=4, head_layers=0)
+
+
+@pytest.mark.parametrize("head_layers", [1, 3])
+def test_widit_deeper_head_still_starts_at_zero_and_is_shift_equivariant(head_layers):
+    model = WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2,
+                  head_channels=16, head_layers=head_layers)
+    x, t, cond = _inputs(2, 16)
+    assert torch.count_nonzero(model(x, t, conditioned=cond)) == 0
+    model = _randomise(model).eval()
+    with torch.no_grad():
+        model.final.linear.weight.zero_()
+        model.final.linear.bias.zero_()
+        out = model(x, t, conditioned=cond)
+        shifted = model(torch.roll(x, (1, 1), (-2, -1)), t, conditioned=torch.roll(cond, (1, 1), (-2, -1)))
+    interior = (..., slice(6, -6), slice(6, -6))
+    torch.testing.assert_close(shifted[interior], torch.roll(out, (1, 1), (-2, -1))[interior])
+
+
+@pytest.mark.parametrize("saved", [
+    dict(head_channels=8, head_layers=1, head_linear=False),
+    dict(head_channels=8, head_layers=1, head_linear=True),
+    dict(head_channels=16, head_layers=3, head_linear=True),
+    dict(head_channels=16, head_layers=2, head_linear=False),
+])
+@pytest.mark.parametrize("target", [
+    dict(head_channels=8, head_layers=1, head_linear=True),
+    dict(head_channels=32, head_layers=2, head_linear=False),
+    dict(head_channels=16, head_layers=3, head_linear=True),
+])
+def test_widit_state_dict_matches_head_capacity_and_linear_path(saved, target):
+    """A skip-head state dict loads into a model built with any other head_channels, head_layers or
+    head_linear, which is rebuilt to match and gives the saved model's outputs."""
+    saved_model = _randomise(_skip(**saved))
+    model = _skip(**target)
+    model.load_state_dict(saved_model.state_dict())
+    for key, value in saved.items():
+        assert getattr(model, key) == value
+        assert model.config[key] == value
+    assert (model.output_linear is not None) == saved["head_linear"]
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(model(x, t, conditioned=cond), saved_model(x, t, conditioned=cond))
+
+
+@pytest.mark.parametrize("target_head", ["skip", "upsample", "conv", "linear"])
+def test_widit_deep_upsample_head_state_dict_is_matched(target_head):
+    saved = _randomise(WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2,
+                             output_head="upsample", head_channels=8, head_layers=2))
+    model = _model(target_head, 16)
+    model.load_state_dict(saved.state_dict())
+    assert model.output_head == "upsample" and model.head_layers == 2 and model.output_linear is None
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(model(x, t, conditioned=cond), saved(x, t, conditioned=cond))
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_skip_checkpoint_from_before_linear_path_loads(tmp_path, spatial_dim):
+    """Skip-head checkpoints saved before head_layers and head_linear existed (config without those
+    keys, no output_linear weights) load without the linear path and give the same outputs."""
+    old = _randomise(WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=1, num_heads=2, window_size=4,
+                           out_channels=2, head_channels=8, head_linear=False))
+    config = {k: v for k, v in old.config.items() if k not in ("head_layers", "head_linear")}
+    path = tmp_path / "skip-v0.2.2.pt"
+    torch.save({"model_state": old.state_dict(), "config": config}, path)
+    for loaded in (WiDiT.load(path), load_model(path)):
+        assert loaded.output_head == "skip"
+        assert loaded.output_linear is None
+        assert loaded.head_layers == 1 and loaded.config["head_linear"] is False
+        x, t, cond = _inputs(spatial_dim, 8)
+        with torch.no_grad():
+            torch.testing.assert_close(loaded(x, t, conditioned=cond), old(x, t, conditioned=cond))
+
+
+@pytest.mark.parametrize("head_layers,head_linear", [(1, True), (3, True), (2, False)])
+def test_widit_save_and_load_roundtrip_head_capacity(tmp_path, head_layers, head_linear):
+    model = _randomise(_skip(head_channels=16, head_layers=head_layers, head_linear=head_linear))
+    path = tmp_path / "model.pt"
+    model.save(path)
+    loaded = WiDiT.load(path)
+    assert loaded.config == model.config
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(x, t, conditioned=cond), model(x, t, conditioned=cond))
+
+
+def test_widit_skip_head_linear_path_flip_average_and_no_conditioning():
+    model = _skip(use_conditioning=False).eval()
+    assert model.output_linear.in_channels == 8 + 1
+    x, t, _ = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        assert model(x, t, flip_average="all").shape == (x.shape[0], 2, 8, 8)
