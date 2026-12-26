@@ -987,11 +987,12 @@ def test_widit_freed_when_deleted(output_head):
 
 # ---- Skip head: linear path and capacity ---------------------------------------------------------
 
-def _skip(head_channels=8, head_layers=1, head_linear=True, spatial_dim=2, use_conditioning=True):
+def _skip(head_channels=8, head_layers=1, head_linear=True, spatial_dim=2, use_conditioning=True,
+          head_modulation=True):
     return WiDiT(
         spatial_dim=spatial_dim, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=2,
         output_head="skip", head_channels=head_channels, head_layers=head_layers, head_linear=head_linear,
-        use_conditioning=use_conditioning,
+        use_conditioning=use_conditioning, head_modulation=head_modulation,
     )
 
 
@@ -1058,6 +1059,8 @@ def test_widit_linear_path_returns_input_exactly(spatial_dim):
         model.output_linear.weight.zero_()
         model.output_linear.bias.zero_()
         model.output_linear.weight[0, model.head_channels] = 1.0  # output channel 0 <- input x
+        model.head_adaln[-1].weight.zero_()  # no timestep modulation (identity)
+        model.head_adaln[-1].bias.zero_()
         out = model(x, t, conditioned=cond)
     torch.testing.assert_close(out[:, 0], x[:, 0])
     assert torch.count_nonzero(out[:, 1]) == 0
@@ -1174,3 +1177,147 @@ def test_widit_skip_head_linear_path_flip_average_and_no_conditioning():
     x, t, _ = _rand_2d(h=8, w=8)
     with torch.no_grad():
         assert model(x, t, flip_average="all").shape == (x.shape[0], 2, 8, 8)
+
+
+# ---- Skip head: timestep modulation --------------------------------------------------------------
+
+def test_widit_skip_head_modulation_by_default():
+    model = _small_widit(2, output_head="skip")
+    assert model.head_modulation and model.config["head_modulation"] is True
+    conv_in = model.head_channels + model.skip_channels
+    last = model.head_adaln[-1]
+    assert last.out_features == 2 * (conv_in + model.head_layers * model.head_channels)
+    assert last.weight.abs().sum() == 0 and last.bias.abs().sum() == 0
+
+
+@pytest.mark.parametrize("output_head", ["upsample", "conv", "linear"])
+def test_widit_modulation_only_in_skip_head(output_head):
+    model = _small_widit(2, output_head=output_head)
+    assert model.head_adaln is None
+    assert model.config["head_modulation"] is False
+    assert not any(key.startswith("head_adaln.") for key in model.state_dict())
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+@pytest.mark.parametrize("head_layers", [1, 2])
+def test_widit_modulation_starts_as_identity(spatial_dim, head_layers):
+    """A new model with modulation gives the same output as the same weights without it."""
+    torch.manual_seed(0)
+    with_mod = _randomise(WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=1, num_heads=2, window_size=4,
+                                out_channels=2, head_channels=8, head_layers=head_layers))
+    with torch.no_grad():
+        with_mod.head_adaln[-1].weight.zero_()
+        with_mod.head_adaln[-1].bias.zero_()
+    without = WiDiT(spatial_dim=spatial_dim, hidden_size=32, depth=1, num_heads=2, window_size=4,
+                    out_channels=2, head_channels=8, head_layers=head_layers, head_modulation=False)
+    state = {k: v for k, v in with_mod.state_dict().items() if not k.startswith("head_adaln.")}
+    without.load_state_dict(state)
+    x, t, cond = _inputs(spatial_dim, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(with_mod(x, t, conditioned=cond), without(x, t, conditioned=cond))
+
+
+def test_widit_modulation_trains_from_zero():
+    torch.manual_seed(0)
+    model = _randomise(_skip())
+    with torch.no_grad():
+        model.head_adaln[-1].weight.zero_()
+        model.head_adaln[-1].bias.zero_()
+    x, t, cond = _rand_2d(h=8, w=8)
+    (model(x, t, conditioned=cond) - x).pow(2).mean().backward()
+    assert model.head_adaln[-1].weight.grad.abs().sum() > 0
+
+
+def test_widit_linear_path_depends_on_timestep_with_modulation():
+    """What the modulation is for: the best linear map from x_t to the predicted noise changes
+    with the timestep. With modulation the linear path's effective weight on x_t depends on t;
+    without it, the same input gives the same output at every timestep."""
+    def head_only(head_modulation):
+        model = _randomise(_skip(head_modulation=head_modulation)).eval()
+        with torch.no_grad():
+            model.final.linear.weight.zero_()
+            model.final.linear.bias.zero_()
+            for conv in model.output_conv:
+                if isinstance(conv, nn.Conv2d):
+                    conv.weight.zero_()
+                    conv.bias.zero_()
+            model.output_linear.weight.zero_()
+            model.output_linear.bias.zero_()
+            model.output_linear.weight[0, model.head_channels] = 1.0
+        return model
+    x, _, cond = _rand_2d(n=1, h=8, w=8)
+    low, high = torch.tensor([10]), torch.tensor([900])
+    with torch.no_grad():
+        plain = head_only(False)
+        torch.testing.assert_close(plain(x, low, conditioned=cond), plain(x, high, conditioned=cond))
+        modulated = head_only(True)
+        out_low, out_high = modulated(x, low, conditioned=cond), modulated(x, high, conditioned=cond)
+    assert not torch.allclose(out_low, out_high)
+    # Global per-channel modulation: each output is still an affine function of x, pixel by pixel.
+    ratio = (out_low[:, 0] - out_low[:, 0].mean()) / (x[:, 0] - x[:, 0].mean())
+    torch.testing.assert_close(ratio, torch.full_like(ratio, ratio.flatten()[0].item()), rtol=1e-3, atol=1e-3)
+
+
+def test_widit_modulation_without_timestep_is_identity():
+    """Regression passes no timestep: the head then runs without modulation."""
+    model = _randomise(WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4,
+                             out_channels=1, use_conditioning=False, head_channels=8)).eval()
+    plain = WiDiT(spatial_dim=2, hidden_size=32, depth=1, num_heads=2, window_size=4, out_channels=1,
+                  use_conditioning=False, head_channels=8, head_modulation=False)
+    plain.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("head_adaln.")})
+    x = torch.randn(2, 1, 8, 8)
+    with torch.no_grad():
+        torch.testing.assert_close(model(x), plain(x))
+
+
+@pytest.mark.parametrize("spatial_dim", [2, 3])
+def test_widit_modulated_head_is_shift_equivariant(spatial_dim):
+    model = _randomise(_small_widit(spatial_dim, output_head="skip")).eval()
+    x, t, cond = _inputs(spatial_dim, 16)
+    with torch.no_grad():
+        model.final.linear.weight.zero_()
+        model.final.linear.bias.zero_()
+        axes = tuple(range(-spatial_dim, 0))
+        shifts = (1,) * spatial_dim
+        out = model(x, t, conditioned=cond)
+        shifted = model(torch.roll(x, shifts, axes), t, conditioned=torch.roll(cond, shifts, axes))
+    interior = (..., *[slice(4, -4)] * spatial_dim)
+    torch.testing.assert_close(shifted[interior], torch.roll(out, shifts, axes)[interior])
+
+
+@pytest.mark.parametrize("saved_mod,target_mod", [(False, True), (True, False), (True, True)])
+def test_widit_state_dict_matches_head_modulation(saved_mod, target_mod):
+    saved = _randomise(_skip(head_modulation=saved_mod))
+    model = _skip(head_modulation=target_mod)
+    model.load_state_dict(saved.state_dict())
+    assert model.head_modulation == saved_mod and model.config["head_modulation"] == saved_mod
+    assert (model.head_adaln is not None) == saved_mod
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(model(x, t, conditioned=cond), saved(x, t, conditioned=cond))
+
+
+def test_widit_skip_checkpoint_from_before_modulation_loads(tmp_path):
+    """Skip-head checkpoints with the linear path but saved before head_modulation existed load
+    without modulation and give the same outputs."""
+    old = _randomise(_skip(head_modulation=False))
+    config = {k: v for k, v in old.config.items() if k != "head_modulation"}
+    path = tmp_path / "skip-v0.2.3.pt"
+    torch.save({"model_state": old.state_dict(), "config": config}, path)
+    for loaded in (WiDiT.load(path), load_model(path)):
+        assert loaded.head_adaln is None and loaded.head_linear and not loaded.head_modulation
+        x, t, cond = _rand_2d(h=8, w=8)
+        with torch.no_grad():
+            torch.testing.assert_close(loaded(x, t, conditioned=cond), old(x, t, conditioned=cond))
+
+
+def test_widit_modulated_head_roundtrip_and_flip_average(tmp_path):
+    model = _randomise(_skip(head_layers=2))
+    path = tmp_path / "model.pt"
+    model.save(path)
+    loaded = WiDiT.load(path)
+    assert loaded.config == model.config
+    x, t, cond = _rand_2d(h=8, w=8)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(x, t, conditioned=cond), model(x, t, conditioned=cond))
+        assert loaded(x, t, conditioned=cond, flip_average="all").shape == (x.shape[0], 2, 8, 8)

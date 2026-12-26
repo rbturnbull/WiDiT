@@ -65,6 +65,18 @@ class WiDiT(ModelBase):
       every frequency. The 1x1 convolution acts on each pixel or voxel alone, so it adds no
       pattern tied to the patch grid. It starts at zero.
 
+      With ``head_modulation=True`` (default) the head is also conditioned on the timestep, like
+      the final layer (adaLN): a per-channel scale and shift computed from the timestep embedding
+      is applied to the head's input (the upsampled features, the input image and the
+      conditioning image, so the linear path's weights effectively depend on the timestep) and
+      to the output of each hidden convolution. The best mapping from the input to the output
+      changes with the noise level (at high noise the noise to predict is almost the input; at
+      low noise it is a small, rescaled residual), and a head that cannot tell the noise levels
+      apart leaves an error floor at high noise. The scale and shift are global per channel, so
+      they add no spatial pattern; they start at zero (identity), so a new model starts as one
+      without modulation. Without a timestep (regression) there is nothing to modulate and the
+      head is the same as without the option.
+
       ``head_layers`` sets the number of hidden 3x3 (3x3x3) convolutions, each of `head_channels`
       channels and followed by a GELU, before the convolution to the output (default 1, the
       original two convolutions). With `head_channels` it sets the capacity of the head.
@@ -89,7 +101,8 @@ class WiDiT(ModelBase):
     Checkpoints saved with any head load into that head automatically, whether through
     `WiDiT.load` or `load_state_dict`; checkpoints saved before the `output_head` option
     existed load into the linear head, and skip-head checkpoints saved before `head_linear`
-    existed load without the linear path. `head_channels`, `head_layers` and `head_linear`
+    existed load without the linear path (and those saved before `head_modulation` existed
+    without modulation). `head_channels`, `head_layers`, `head_linear` and `head_modulation`
     are also read from the weights.
     """
 
@@ -112,6 +125,7 @@ class WiDiT(ModelBase):
         head_channels: int = 32,
         head_layers: int = 1,
         head_linear: bool = True,
+        head_modulation: bool = True,
         **kwargs,
     ):
         super().__init__()
@@ -136,6 +150,7 @@ class WiDiT(ModelBase):
             head_channels=head_channels,
             head_layers=head_layers,
             head_linear=head_linear,
+            head_modulation=head_modulation,
         )
 
         assert spatial_dim in (2, 3), f"spatial_dim must be 2 or 3, got {spatial_dim}"
@@ -211,7 +226,7 @@ class WiDiT(ModelBase):
 
         # Final projection head (equal patch per axis enforced in unpatchify)
         self.hidden_size = hidden_size
-        self._build_head(output_head, head_channels, head_layers, head_linear)
+        self._build_head(output_head, head_channels, head_layers, head_linear, head_modulation)
 
         self.init_weights()
 
@@ -221,7 +236,12 @@ class WiDiT(ModelBase):
         return self.in_channels * (2 if self.use_conditioning else 1)
 
     def _build_head(
-        self, output_head: str, head_channels: int, head_layers: int = 1, head_linear: bool = True
+        self,
+        output_head: str,
+        head_channels: int,
+        head_layers: int = 1,
+        head_linear: bool = True,
+        head_modulation: bool = True,
     ) -> None:
         """Create the final layer, and for the convolutional heads the convolutions after it."""
         if output_head not in OUTPUT_HEADS:
@@ -235,10 +255,13 @@ class WiDiT(ModelBase):
         self.head_layers = head_layers
         # The linear path is part of the skip head only.
         self.head_linear = bool(head_linear) and output_head == "skip"
+        # So is the timestep modulation.
+        self.head_modulation = bool(head_modulation) and output_head == "skip"
         self.config["output_head"] = output_head
         self.config["head_channels"] = head_channels
         self.config["head_layers"] = head_layers
         self.config["head_linear"] = self.head_linear
+        self.config["head_modulation"] = self.head_modulation
 
         final_channels = self.out_channels if output_head == "linear" else head_channels
         self.final = WiDiTFinalLayer(
@@ -252,6 +275,7 @@ class WiDiT(ModelBase):
 
         self.output_conv = None
         self.output_linear = None
+        self.head_adaln = None
         if output_head != "linear":
             Conv = get_conv(self.spatial_dim)
             conv_in = head_channels + (self.skip_channels if output_head == "skip" else 0)
@@ -262,6 +286,11 @@ class WiDiT(ModelBase):
             self.output_conv = nn.Sequential(*layers)
             if self.head_linear:
                 self.output_linear = Conv(conv_in, self.out_channels, kernel_size=1)
+            if self.head_modulation:
+                # Scale and shift for the head's input and for each hidden convolution's output
+                self.head_adaln = nn.Sequential(
+                    nn.SiLU(), nn.Linear(self.hidden_size, 2 * (conv_in + head_layers * head_channels), bias=True)
+                )
             self._init_output_conv()
 
     def _init_output_conv(self) -> None:
@@ -285,6 +314,10 @@ class WiDiT(ModelBase):
             # Starts at zero; its weights still receive gradients, because its input is not zero.
             nn.init.zeros_(self.output_linear.weight)
             nn.init.zeros_(self.output_linear.bias)
+        if self.head_adaln is not None:
+            # adaLN-Zero: the modulation starts as the identity; it still receives gradients.
+            nn.init.zeros_(self.head_adaln[-1].weight)
+            nn.init.zeros_(self.head_adaln[-1].bias)
 
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -308,6 +341,7 @@ class WiDiT(ModelBase):
         patch_volume = self.patch_size_per_axis[0] ** self.spatial_dim
         conv_weight = state_dict.get(prefix + "output_conv.0.weight")
         head_layers, head_linear = self.head_layers, self.config.get("head_linear", True)
+        head_modulation = self.config.get("head_modulation", True)
         if conv_weight is None:
             output_head, head_channels = "linear", self.head_channels
         else:
@@ -329,22 +363,26 @@ class WiDiT(ModelBase):
             )
             head_layers = n_convs - 1
             head_linear = (prefix + "output_linear.weight") in state_dict
+            head_modulation = any(key.startswith(prefix + "head_adaln.") for key in state_dict)
         if output_head == self.output_head and (
             output_head == "linear"
             or (
                 head_channels == self.head_channels
                 and head_layers == self.head_layers
                 and head_linear == self.head_linear
+                and head_modulation == self.head_modulation
             )
         ):
             return
         reference = self.final.linear.weight
-        self._build_head(output_head, head_channels, head_layers, head_linear)
+        self._build_head(output_head, head_channels, head_layers, head_linear, head_modulation)
         self.final.to(device=reference.device, dtype=reference.dtype)
         if self.output_conv is not None:
             self.output_conv.to(device=reference.device, dtype=reference.dtype)
         if self.output_linear is not None:
             self.output_linear.to(device=reference.device, dtype=reference.dtype)
+        if self.head_adaln is not None:
+            self.head_adaln.to(device=reference.device, dtype=reference.dtype)
 
     def init_weights(self) -> None:
         def _xavier_linear(module: nn.Module) -> None:
@@ -510,10 +548,33 @@ class WiDiT(ModelBase):
             skip = [input_tensor, conditioned] if self.use_conditioning else [input_tensor]
             output = torch.cat([output, *skip], dim=1)                      # (N, head_channels + skip, *spatial)
         if self.output_conv is not None:
-            head_input = output
-            output = self.output_conv(head_input)                           # mixes across patch boundaries
-            if self.output_linear is not None:
-                output = output + self.output_linear(head_input)            # linear path (skip head)
+            output = self._run_output_conv(output, timestep_embedding)      # mixes across patch boundaries
+        return output
+
+    def _run_output_conv(self, head_input: torch.Tensor, timestep_embedding: torch.Tensor | None) -> torch.Tensor:
+        """The convolutions of the head (and its linear path), modulated by the timestep if enabled."""
+        modulation = None
+        if self.head_adaln is not None and timestep_embedding is not None:
+            extra_dims = (1,) * self.spatial_dim
+            params = self.head_adaln(timestep_embedding)                     # (N, 2 * channels)
+            shifts, scales = params[:, : params.shape[1] // 2], params[:, params.shape[1] // 2 :]
+            sizes = [head_input.shape[1]] + [self.head_channels] * self.head_layers
+            modulation = [
+                (shift.reshape(*shift.shape, *extra_dims), scale.reshape(*scale.shape, *extra_dims))
+                for shift, scale in zip(shifts.split(sizes, dim=1), scales.split(sizes, dim=1))
+            ]
+            shift, scale = modulation[0]
+            head_input = head_input * (1 + scale) + shift
+        output = head_input
+        hidden = 0
+        for module in self.output_conv:
+            output = module(output)
+            if modulation is not None and isinstance(module, (nn.Conv2d, nn.Conv3d)) and hidden < self.head_layers:
+                hidden += 1
+                shift, scale = modulation[hidden]
+                output = output * (1 + scale) + shift                       # before the GELU
+        if self.output_linear is not None:
+            output = output + self.output_linear(head_input)                # linear path (skip head)
         return output
 
     def _upsample_tokens(self, token_tensor: torch.Tensor, token_grid_sizes: tuple[int, ...]) -> torch.Tensor:
